@@ -1,0 +1,166 @@
+# Chapter 1: 数据源定义 (Source & Query)
+
+
+欢迎来到 Chronon 的世界！Chronon 是一个强大的特征工程平台，旨在帮助你轻松、可靠地构建和管理机器学习特征。
+
+在我们的旅程开始之前，让我们先来谈谈特征工程的第一步：获取数据。无论你要做什么复杂的计算，一切都始于原始数据。就像一位大厨，在展示精湛厨艺之前，必须先准备好新鲜、正确的食材。
+
+本章，我们将学习 Chronon 中最基础也是最重要的概念：`Source` (数据源) 和 `Query` (查询)。它们共同构成了我们特征工程的“采购清单”和“备菜指南”，确保我们能从正确的地方，拿到正确的数据。
+
+### 核心问题：如何告诉 Chronon 去哪里拿数据？
+
+假设我们正在为一个电商平台构建一个推荐系统。我们的原始数据存储在一个 Hive 表 `analytics.user_purchases` 中，记录了用户的每一次购买行为。
+
+这个表可能长这样：
+
+| user_id | item_id | price | quantity | purchase_ts | status | ds (分区) |
+| :--- | :--- | :--- | :--- | :--- | :--- |:--- |
+| 1001 | 8a2d | 15.50 | 2 | 1672531200000 | SUCCESS | 2023-01-01 |
+| 1002 | 3b7f | 99.99 | 1 | 1672534800000 | SUCCESS | 2023-01-01 |
+| 1001 | 5c1e | 20.00 | 1 | 1672538400000 | FAILED | 2023-01-01 |
+| ... | ... | ... | ... | ... | ... |... |
+
+为了计算特征（例如，“用户最近一周的总消费金额”），我们首先需要告诉 Chronon：
+1.  **去哪里找** 这个 `user_purchases` 表。
+2.  从表中**选择哪些数据**。我们可能不需要所有列，并且只想看 `status` 为 `SUCCESS` 的成功购买记录。
+3.  如何对数据进行**初步处理**。比如，我们可以直接计算出每笔订单的金额（`price * quantity`）。
+
+`Source` 和 `Query` 就是用来解决这些问题的。
+
+### 分解概念：`Source` 与 `Query`
+
+让我们用烹饪的类比来理解这两个概念：
+
+*   **`Source` (数据源)**：定义了数据的**来源**，好比是告诉厨师去哪个“市场”采购食材。这个市场可以是 Hive 数据仓库中的一张表，也可以是 Kafka 消息队列中的一个主题 (topic)。
+*   **`Query` (查询)**：定义了**如何获取和预处理**数据，就像是厨师手中的“备菜指南”。它详细说明了需要哪些“食材”（选择哪些列）、如何筛选（过滤条件）以及如何初步处理（字段转换）。
+
+`Query` 通常被包裹在 `Source` 内部，它们协同工作，共同完成数据准备的任务。
+
+#### 1. `Query`：你的备菜指南
+
+`Query` 让我们能够像写 SQL 一样灵活地定义数据处理逻辑，但又无需编写完整的 SQL 查询语句。它主要由以下几个部分组成：
+
+*   `selects`: 一个字典，用来选择列和进行简单的转换。键 (key) 是新列的别名，值 (value) 是一个 Spark SQL 表达式。
+*   `wheres`: 一个列表，包含多个过滤条件。Chronon 会用 `AND` 将它们连接起来。
+*   `time_column`: 指定哪一列代表事件发生的时间。这对于后续计算时间窗口特征至关重要。
+
+让我们为我们的电商场景创建一个 `Query`。我们希望：
+1.  选择 `user_id` 和 `item_id`。
+2.  创建一个新列 `purchase_value`，其值为 `price * quantity`。
+3.  只保留 `status = 'SUCCESS'` 的记录。
+4.  使用 `purchase_ts` 作为时间列。
+
+```python
+from ai.chronon import Query
+
+# 定义一个查询，告诉 Chronon 如何从原始表中提取和转换数据
+purchase_event_query = Query(
+    selects={
+        "user_id": "user_id",
+        "item_id": "item_id",
+        "purchase_value": "price * quantity" # 创建一个新列
+    },
+    wheres=[
+        "status = 'SUCCESS'" # 只选择成功的购买记录
+    ],
+    time_column="purchase_ts" # 指定时间戳列
+)
+```
+这段代码非常直观。我们定义了一个 `purchase_event_query` 对象，它清晰地描述了我们的数据预处理步骤，就像一张详细的备菜卡。
+
+#### 2. `Source`：指定采购市场
+
+有了“备菜指南” (`Query`)，我们现在需要指定去哪个“市场” (`Source`)。Chronon 支持多种数据源类型，最常见的两种是 `EventSource` 和 `EntitySource`。
+
+*   **`EventSource` (事件源)**: 用于表示随时间不断发生的、不可变的数据，比如用户点击、购买、浏览等“事件”。我们电商平台的购买记录就是典型的事件数据。
+*   **`EntitySource` (实体源)**: 用于表示会随时间变化的状态数据，比如用户画像表中的用户城市、会员等级等。这些数据会被更新。
+
+在我们的例子中，用户购买是一个个独立的事件，所以我们使用 `EventSource`。
+
+```python
+from ai.chronon import EventSource
+
+# 将我们之前定义的 query 应用于一个具体的 Hive 表
+purchase_source = EventSource(
+    table="analytics.user_purchases",
+    query=purchase_event_query
+)
+```
+看，我们只用了两行代码，就将“备菜指南” (`purchase_event_query`) 和“采购市场” (`analytics.user_purchases` Hive 表) 关联起来了。现在，`purchase_source` 这个对象就完整地定义了我们特征计算所需的基础数据。
+
+### 工作原理：Chronon 在幕后做了什么？
+
+当你定义好 `Source` 和 `Query` 并运行一个特征计算任务时，Chronon 会在背后为你处理繁琐的工作。
+
+**第一步：生成 SQL 查询**
+
+Chronon 的计算引擎（通常是 Spark）会解析你的 `Source` 和 `Query` 配置，并动态地生成一个完整的 Spark SQL 查询语句。
+
+对于我们上面的例子，生成的 SQL 会类似于这样：
+
+```sql
+SELECT
+  user_id as `user_id`,
+  item_id as `item_id`,
+  price * quantity as `purchase_value`,
+  purchase_ts as `ts` -- Chronon 会自动将 time_column 重命名为 ts
+FROM
+  analytics.user_purchases
+WHERE
+  (status = 'SUCCESS')
+```
+这个过程可以用一个简单的流程图来表示：
+
+```mermaid
+sequenceDiagram
+    participant User as 用户 (Python 配置)
+    participant Chronon as Chronon 编译器
+    participant Spark as Spark 引擎
+    participant Hive as Hive 数据仓库
+
+    User->>Chronon: 定义 Source 和 Query 对象
+    Chronon->>Spark: 1. 将配置翻译成 Spark SQL
+    Spark->>Hive: 2. 执行 SQL 查询
+    Hive-->>Spark: 3. 返回过滤和处理后的数据
+    Spark-->>Chronon: 4. 数据准备就绪，可用于下一步计算
+```
+
+**第二步：深入代码**
+
+这个 SQL 生成逻辑主要位于 Chronon 的 Scala 代码库中。例如，在 `QueryUtils.scala` 文件里，有一个 `build` 函数，它负责将 `selects`、`table` 和 `wheres` 这些部分组合成一个查询字符串。
+
+```scala
+// 文件: api/src/main/scala/ai/chronon/api/QueryUtils.scala
+
+// 这个函数将配置信息转化为 SQL 字符串
+def build(selects: Map[String, String],
+          table: String,
+          wheres: scala.collection.Seq[String],
+          ...): String = {
+
+    val finalSelects = buildSelects(selects, ...) // 处理 select 表达式
+
+    val whereClause = ... // 将 wheres 列表用 "AND" 连接
+
+    s"""SELECT
+       |  ${finalSelects.mkString(",\n  ")}
+       |FROM $table $whereClause""".stripMargin // 拼接成最终的 SQL
+}
+```
+虽然你日常使用 Chronon 时不需要编写 Scala，但了解这个过程有助于你理解：你的 Python 配置是如何驱动底层强大的 Spark 引擎为你高效地准备数据的。
+
+### 总结与展望
+
+在这一章中，我们学习了 Chronon 中最基础的构件：
+*   **`Query`**：它像一份“备菜指南”，定义了需要选择哪些列（`selects`）、应用什么过滤条件（`wheres`）以及如何进行初步转换。
+*   **`Source`**：它像一个“采购市场”，指明了原始数据的具体位置（例如 Hive 表），并将 `Query` 应用于其上。
+
+通过将 `Source` 和 `Query` 结合，我们为后续的特征计算打下了坚实、清晰的数据基础。这使得我们的特征定义与底层数据源的物理细节解耦，更加易于维护和理解。
+
+现在，我们的“食材”已经按照要求准备好了。在下一章中，我们将开始真正的“烹饪”——学习如何基于这些准备好的数据定义聚合特征。
+
+准备好了吗？让我们进入下一章：[特征定义 (GroupBy)](02_特征定义__groupby__.md)。
+
+---
+
+Generated by [AI Codebase Knowledge Builder](https://github.com/The-Pocket/Tutorial-Codebase-Knowledge)
